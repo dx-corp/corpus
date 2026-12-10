@@ -39,9 +39,8 @@ pub(crate) fn random_key_material() -> [u8; 32] {
 }
 
 fn random_bytes<const N: usize>() -> [u8; N] {
-    use rand::RngCore;
     let mut out = [0u8; N];
-    rand::rngs::OsRng.fill_bytes(&mut out);
+    getrandom::fill(&mut out).expect("the OS random number generator is available");
     out
 }
 
