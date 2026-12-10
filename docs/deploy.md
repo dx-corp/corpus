@@ -134,6 +134,11 @@ boundary. For production malware scanning on Linux:
 macOS and Colima hosts typically only ship `runc`; gVisor is a real Linux
 host configuration.
 
+Upgrade `corpus-server` and `corpus-scanner` together. The server rejects
+scanner replies that lack an engine version or report a different YARA-X
+version. Rejected replies count as failed scans and leave the scan cache
+empty for those attempts.
+
 ## Detonation (optional)
 
 Sample egress is off by default.

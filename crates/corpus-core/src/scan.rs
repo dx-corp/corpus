@@ -19,7 +19,8 @@ use uuid::Uuid;
 /// Per-file scan configuration. The digest over this config is part of the
 /// cache key, so changing limits invalidates cached results.
 pub const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-const SCAN_CONFIG: &str = "corpus-scan-config:v1:timeout_ms=10000:max_match_evidence=64";
+// v2 excludes cache entries written before the helper verified its engine.
+const SCAN_CONFIG: &str = "corpus-scan-config:v2:timeout_ms=10000:max_match_evidence=64";
 
 /// Digest of scan configuration folded into cache keys.
 pub fn scan_config_digest() -> String {
@@ -76,7 +77,8 @@ pub struct RuleMatchEvidence {
     pub patterns: Vec<PatternEvidence>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 /// Terminal status of a scan attempt (match / clean / timeout / error).
 pub enum ScanStatus {
     Clean,
@@ -97,6 +99,7 @@ impl ScanStatus {
 }
 
 /// Full scan result: status, matches, and timing metadata.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ScanOutcome {
     pub status: ScanStatus,
     pub matches: Vec<RuleMatchEvidence>,

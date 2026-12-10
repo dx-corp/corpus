@@ -12,6 +12,7 @@
 //! scan only if explicitly configured (dev mode).
 
 use crate::scan::ScanOutcome;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,14 +70,13 @@ fn seatbelt_profile(_scanner: &Path, _sample_dir: &Path) -> String {
         .to_string()
 }
 
-/// Run the sandboxed scan. Returns ScanOutcome-shaped data as JSON value
-/// plus a terminal status string.
-pub async fn scan_subprocess(
+/// Run the sandboxed scan and verify the helper's engine before returning its result.
+async fn scan_subprocess(
     rules: &[(String, String)],
     sample_path: &Path,
     timeout: Duration,
     output_cap: usize,
-) -> std::io::Result<serde_json::Value> {
+) -> io::Result<ScanOutcome> {
     let scanner = scanner_binary();
     let job = serde_json::json!({
         "rules": rules,
@@ -87,13 +87,13 @@ pub async fn scan_subprocess(
 
 /// Test hook: run the scanner with a custom job body (used for timeout
 /// and output-cap tests).
-pub async fn run_sandboxed(
+async fn run_sandboxed(
     scanner: &Path,
     sample_path: &Path,
     job_json: &str,
     timeout: Duration,
     output_cap: usize,
-) -> std::io::Result<serde_json::Value> {
+) -> io::Result<ScanOutcome> {
     #[allow(unused_variables)]
     let sample_dir = sample_path.parent().unwrap_or(Path::new("/"));
 
@@ -141,26 +141,14 @@ pub async fn run_sandboxed(
         Err(_) => {
             // kill_on_drop: dropping the child here terminates the runaway.
             let _ = write_task.await;
-            return Ok(serde_json::json!({
-                "status": "timeout", "matches": [], "duration_ms": timeout.as_millis() as i64,
-                "error_code": format!("scan exceeded {}ms sandbox timeout", timeout.as_millis()),
-            }));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("scan exceeded {}ms sandbox timeout", timeout.as_millis()),
+            ));
         }
     };
     let _ = write_task.await;
-    if output.stdout.len() > output_cap {
-        return Ok(serde_json::json!({
-            "status": "error", "matches": [], "duration_ms": 0,
-            "error_code": format!("scanner output exceeded {output_cap} byte cap"),
-        }));
-    }
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-        serde_json::json!({
-            "status": "error", "matches": [], "duration_ms": 0,
-            "error_code": format!("scanner produced invalid output (exit {:?})", output.status.code()),
-        })
-    });
-    Ok(parsed)
+    decode_helper_output(output, output_cap)
 }
 
 #[cfg(target_os = "linux")]
@@ -212,31 +200,25 @@ pub async fn scan_with_tier(
     compiled: Option<&yara_x::Rules>,
     bytes: &[u8],
     sample_path: Option<&Path>,
-) -> ScanOutcome {
+) -> io::Result<ScanOutcome> {
     match tier {
         ScannerTier::InProcess => {
             let rules = compiled.expect("inprocess tier requires compiled rules");
-            crate::scan::scan_bytes(rules, bytes)
+            Ok(crate::scan::scan_bytes(rules, bytes))
         }
         ScannerTier::Subprocess => {
             let path = match sample_path {
                 Some(p) => p,
-                None => return error_outcome("subprocess tier requires a sample path"),
+                None => return Err(io::Error::other("subprocess tier requires a sample path")),
             };
-            match scan_subprocess(sources, path, crate::scan::SCAN_TIMEOUT, 1024 * 1024).await {
-                Ok(v) => outcome_from_json(&v),
-                Err(e) => error_outcome(&format!("sandbox spawn: {e}")),
-            }
+            scan_subprocess(sources, path, crate::scan::SCAN_TIMEOUT, 1024 * 1024).await
         }
         ScannerTier::Gvisor => {
             let path = match sample_path {
                 Some(p) => p,
-                None => return error_outcome("gvisor tier requires a sample path"),
+                None => return Err(io::Error::other("gvisor tier requires a sample path")),
             };
-            match scan_gvisor(sources, path, crate::scan::SCAN_TIMEOUT, 1024 * 1024).await {
-                Ok(v) => outcome_from_json(&v),
-                Err(e) => error_outcome(&e),
-            }
+            scan_gvisor(sources, path, crate::scan::SCAN_TIMEOUT, 1024 * 1024).await
         }
     }
 }
@@ -270,18 +252,18 @@ pub fn check_min_tier(tier: ScannerTier) -> Option<String> {
 ///
 /// Host prerequisites (Linux): gVisor `runsc` installed and either on PATH
 /// or registered as a Docker runtime. See docs/deploy.md.
-pub async fn scan_gvisor(
+async fn scan_gvisor(
     rules: &[(String, String)],
     sample_path: &Path,
     timeout: Duration,
     output_cap: usize,
-) -> std::result::Result<serde_json::Value, String> {
+) -> io::Result<ScanOutcome> {
     let scanner = scanner_binary();
     if !scanner.exists() {
-        return Err(format!(
+        return Err(io::Error::other(format!(
             "corpus-scanner binary not found at {}",
             scanner.display()
-        ));
+        )));
     }
     let job = serde_json::json!({
         "rules": rules,
@@ -289,11 +271,11 @@ pub async fn scan_gvisor(
     });
     let sample_dir = sample_path
         .parent()
-        .ok_or_else(|| "sample path has no parent".to_string())?;
+        .ok_or_else(|| io::Error::other("sample path has no parent"))?;
     let sample_name = sample_path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| "sample file name invalid".to_string())?;
+        .ok_or_else(|| io::Error::other("sample file name invalid"))?;
 
     // Prefer bare runsc (OCI runtime) when present; else docker runtime.
     if which_on_path("runsc") {
@@ -311,9 +293,10 @@ pub async fn scan_gvisor(
         return run_via_docker_runsc(&scanner, sample_path, &job.to_string(), timeout, output_cap)
             .await;
     }
-    Err("gvisor tier: neither `runsc` nor `docker` found on PATH; \
-         install gVisor on a Linux host (docs/deploy.md)"
-        .into())
+    Err(io::Error::other(
+        "gvisor tier: neither `runsc` nor `docker` found on PATH; \
+         install gVisor on a Linux host (docs/deploy.md)",
+    ))
 }
 
 fn which_on_path(bin: &str) -> bool {
@@ -333,7 +316,7 @@ async fn run_via_docker_runsc(
     job_json: &str,
     timeout: Duration,
     output_cap: usize,
-) -> std::result::Result<serde_json::Value, String> {
+) -> io::Result<ScanOutcome> {
     // docker run --rm --runtime=runsc -i \
     //   -v scanner:/scanner:ro -v sample:/sample:ro \
     //   --network=none gcr.io/distroless/static-debian12 \
@@ -354,14 +337,14 @@ async fn run_via_docker_runsc(
         .args(["info", "--format", "{{.Runtimes}}"])
         .output()
         .await
-        .map_err(|e| format!("docker info: {e}"))?;
+        .map_err(|e| io::Error::other(format!("docker info: {e}")))?;
     let runtimes = String::from_utf8_lossy(&probe.stdout);
     if !runtimes.contains("runsc") {
-        return Err(format!(
+        return Err(io::Error::other(format!(
             "docker has no runsc runtime (runtimes={}); install gVisor and \
              register runsc (docs/deploy.md)",
             runtimes.trim()
-        ));
+        )));
     }
 
     let mut cmd = tokio::process::Command::new("docker");
@@ -402,7 +385,7 @@ async fn run_via_docker_runsc(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| format!("docker run spawn: {e}"))?;
+    let mut child = cmd.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let job_bytes = job.into_bytes();
     let write_task = tokio::spawn(async move {
@@ -411,35 +394,17 @@ async fn run_via_docker_runsc(
         let _ = stdin.shutdown().await;
     });
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(res) => res.map_err(|e| format!("docker wait: {e}"))?,
+        Ok(res) => res?,
         Err(_) => {
             let _ = write_task.await;
-            return Ok(serde_json::json!({
-                "status": "timeout", "matches": [], "duration_ms": timeout.as_millis() as i64,
-                "error_code": format!("gvisor scan exceeded {}ms", timeout.as_millis()),
-            }));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("gvisor scan exceeded {}ms", timeout.as_millis()),
+            ));
         }
     };
     let _ = write_task.await;
-    if output.stdout.len() > output_cap {
-        return Ok(serde_json::json!({
-            "status": "error", "matches": [], "duration_ms": 0,
-            "error_code": format!("scanner output exceeded {output_cap} byte cap"),
-        }));
-    }
-    if !output.status.success() && output.stdout.is_empty() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "gvisor docker run failed (exit {:?}): {err}",
-            output.status.code()
-        ));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|e| {
-        format!(
-            "gvisor scanner invalid JSON ({e}); stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
+    decode_helper_output(output, output_cap)
 }
 
 async fn run_via_runsc(
@@ -449,7 +414,7 @@ async fn run_via_runsc(
     job_json: &str,
     timeout: Duration,
     output_cap: usize,
-) -> std::result::Result<serde_json::Value, String> {
+) -> io::Result<ScanOutcome> {
     // Direct runsc do rootless is complex (needs OCI bundle). Prefer docker
     // path; bare runsc without bundle still fails closed with a clear error
     // unless CORPUS_RUNSC_BUNDLE is set.
@@ -464,10 +429,10 @@ async fn run_via_runsc(
             timeout,
             output_cap,
         );
-        return Err(format!(
+        return Err(io::Error::other(format!(
             "runsc bundle mode configured ({bundle}) but OCI bundle execution \
              is not wired in this build; use docker --runtime=runsc"
-        ));
+        )));
     }
     // Fall through message: try docker if available.
     if which_on_path("docker") {
@@ -480,47 +445,51 @@ async fn run_via_runsc(
         )
         .await;
     }
-    Err(
+    Err(io::Error::other(
         "runsc is on PATH but CORPUS_RUNSC_BUNDLE is unset and docker is \
-         unavailable; register runsc as a Docker runtime (docs/deploy.md)"
-            .into(),
-    )
+         unavailable; register runsc as a Docker runtime (docs/deploy.md)",
+    ))
 }
 
-fn error_outcome(msg: &str) -> ScanOutcome {
-    ScanOutcome {
-        status: crate::scan::ScanStatus::Error,
-        matches: Vec::new(),
-        duration_ms: 0,
-        error_code: Some(msg.to_string()),
+fn decode_helper_output(
+    output: std::process::Output,
+    output_cap: usize,
+) -> io::Result<ScanOutcome> {
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "scanner exited with {}",
+            output.status
+        )));
     }
-}
-
-fn outcome_from_json(v: &serde_json::Value) -> ScanOutcome {
-    let status = match v.get("status").and_then(|s| s.as_str()) {
-        Some("matched") => crate::scan::ScanStatus::Matched,
-        Some("clean") => crate::scan::ScanStatus::Clean,
-        Some("timeout") => crate::scan::ScanStatus::Timeout,
-        _ => crate::scan::ScanStatus::Error,
-    };
-    let matches = v
-        .get("matches")
-        .and_then(|m| m.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| serde_json::from_value(m.clone()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    ScanOutcome {
-        status,
-        matches,
-        duration_ms: v.get("duration_ms").and_then(|d| d.as_i64()).unwrap_or(0),
-        error_code: v
-            .get("error_code")
-            .and_then(|e| e.as_str())
-            .map(|s| s.to_string()),
+    if output.stdout.len() > output_cap {
+        return Err(io::Error::other(format!(
+            "scanner output exceeded {output_cap} byte cap"
+        )));
     }
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        engine_version: Option<String>,
+        #[serde(flatten)]
+        scan: ScanOutcome,
+    }
+    let reply: Reply = serde_json::from_slice(&output.stdout)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let version = reply.engine_version.as_deref().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "scanner did not report its engine version",
+        )
+    })?;
+    if version != crate::ENGINE_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "scanner engine is {version}, server requires {}",
+                crate::ENGINE_VERSION
+            ),
+        ));
+    }
+    Ok(reply.scan)
 }
 
 #[cfg(test)]
@@ -584,10 +553,47 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            outcome["status"], "matched",
-            "subprocess scan must match: {outcome}"
-        );
+        assert_eq!(outcome.status, crate::scan::ScanStatus::Matched);
+        assert_eq!(outcome.matches[0].rule_id, "SandboxMarker");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subprocess_rejects_legacy_and_mismatched_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sample = dir.path().join("sample.bin");
+        std::fs::write(&sample, b"payload CORPUS_SANDBOX_MARKER tail").unwrap();
+        let scanner = dir.path().join("scanner");
+        let job = serde_json::json!({"rules": [["default", RULE]], "sample_path": sample});
+        for (version, expected) in [
+            (None, "scanner did not report its engine version"),
+            (Some("yara-x-1.23.0"), "scanner engine is yara-x-1.23.0"),
+        ] {
+            let mut reply = serde_json::json!({
+                "status": "matched",
+                "matches": [{"rule_id": "SandboxMarker", "namespace": "default", "patterns": []}],
+                "duration_ms": 0,
+                "error_code": null,
+            });
+            if let Some(version) = version {
+                reply["engine_version"] = version.into();
+            }
+            std::fs::write(&scanner, format!("#!/bin/sh\nprintf '%s' '{reply}'\n")).unwrap();
+            std::fs::set_permissions(&scanner, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let err = run_sandboxed(
+                &scanner,
+                &sample,
+                &job.to_string(),
+                Duration::from_secs(15),
+                1024 * 1024,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -605,7 +611,7 @@ mod tests {
             "sample_path": sample,
             "sleep_ms": 10000,
         });
-        let outcome = run_sandboxed(
+        let error = run_sandboxed(
             &scanner,
             &sample,
             &job.to_string(),
@@ -613,7 +619,7 @@ mod tests {
             1024 * 1024,
         )
         .await
-        .unwrap();
-        assert_eq!(outcome["status"], "timeout");
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

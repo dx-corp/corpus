@@ -141,19 +141,36 @@ pub async fn by_sha256(
 /// matched artifacts, actions per host set.
 pub async fn by_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<InvestigationReport> {
     let blast = report::by_hunt(pool, tenant_id, hunt_id, true).await?;
-    let hunt = blast.hunt.clone();
     if blast.artifacts.is_empty() {
+        let (summary, reason, recommended_actions) = if blast.attestation.is_some() {
+            (
+                "matched no artifacts across the pinned watermark. Proof-of-absence attestation is included on the blast-radius payload.",
+                "no matches",
+                vec![RecommendedAction {
+                    action: "none".into(),
+                    priority: "low".into(),
+                    detail:
+                        "No matched artifacts. Retain the attestation for the investigation record."
+                            .into(),
+                    host_names: vec![],
+                    sha256s: vec![],
+                }],
+            )
+        } else {
+            (
+                "has no recorded matches and has yet to establish full coverage.",
+                "coverage incomplete",
+                vec![],
+            )
+        };
         return Ok(InvestigationReport {
             generated_at: Utc::now(),
             tenant_id,
-            title: format!("Hunt {hunt_id}: no matches"),
-            executive_summary: format!(
-                "Hunt {hunt_id} matched no artifacts across the pinned watermark. \
-                 Proof-of-absence attestation is included on the blast-radius payload."
-            ),
+            title: format!("Hunt {hunt_id}: no recorded matches"),
+            executive_summary: format!("Hunt {hunt_id} {summary}"),
             severity: SeveritySummary {
                 level: "info".into(),
-                reasons: vec!["no matches".into()],
+                reasons: vec![reason.into()],
             },
             seed_sha256: String::new(),
             seed_artifact_id: Uuid::nil(),
@@ -176,14 +193,7 @@ pub async fn by_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<In
                 group_id: None,
                 members: vec![],
             },
-            recommended_actions: vec![RecommendedAction {
-                action: "none".into(),
-                priority: "low".into(),
-                detail: "No matched artifacts; retain attestation for the investigation record."
-                    .into(),
-                host_names: vec![],
-                sha256s: vec![],
-            }],
+            recommended_actions,
             verification_state: report::HISTORICAL_OBSERVATION_ONLY.to_string(),
         });
     }
@@ -192,18 +202,27 @@ pub async fn by_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<In
     let seed = blast.artifacts[0].sha256.clone();
     let mut report = by_sha256(pool, tenant_id, &seed).await?;
     report.title = format!(
-        "Hunt {} campaign ({} artifacts)",
-        hunt.as_ref().map(|h| h.id.to_string()).unwrap_or_default(),
-        report.blast_radius.artifacts.len()
+        "Hunt {hunt_id} retained matches ({} artifacts)",
+        blast.artifacts.len()
     );
     // Replace blast with hunt-scoped expansion (includes all hunt matches).
     report.blast_radius = blast;
     report.executive_summary = format!(
-        "Hunt-driven investigation: {} host(s) touched, {} artifact(s), severity={}.",
+        "Retained hunt matches cover {} host(s) and {} artifact(s). Severity is {}.",
         report.blast_radius.hosts.len(),
         report.blast_radius.artifacts.len(),
         report.severity.level
     );
+    if let Some(count) = report
+        .blast_radius
+        .hunt_match_evidence
+        .as_ref()
+        .and_then(|evidence| evidence.latest_execution_rule_matches)
+    {
+        report.executive_summary.push_str(&format!(
+            " The rule match count for the latest fully covered execution was {count}."
+        ));
+    }
     report.recommended_actions = recommend(
         &seed,
         &report.blast_radius,

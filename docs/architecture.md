@@ -81,6 +81,13 @@ Code: `corpus_core::rules`, `registry`, `scan`, `sandbox`, `hunts`.
 
 Hunt states: `DRAFT → QUEUED → PLANNED → RUNNING → COMPLETED|COMPLETED_PARTIAL|FAILED`.
 
+Each hunt runs with the engine version stored on its immutable bundle. After an
+engine upgrade, completed hunts and their reports remain readable. To scan with
+the new engine, publish the same rules under the new version. Activate that
+publication to restore forward coverage, or create a retro hunt using its new
+digest. Queued hunts for the older engine can only be claimed by workers
+running that version.
+
 ### Analysis plane (similarity)
 
 Post-ingest (and backfill):

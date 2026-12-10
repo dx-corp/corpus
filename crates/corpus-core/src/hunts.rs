@@ -92,6 +92,7 @@ pub async fn create_hunt(
     bundle_digest: &str,
 ) -> Result<HuntResponse> {
     let bundle = registry::get_bundle(pool, tenant_id, bundle_digest).await?;
+    require_bundle_engine(&bundle.engine_version)?;
     let id = Uuid::new_v4();
     let row = sqlx::query_as::<_, HuntRow>(concat!(
         "INSERT INTO hunt (id, tenant_id, kind, bundle_id, bundle_digest, state, created_at)
@@ -145,6 +146,31 @@ async fn set_state(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid, state: &str) -
         .execute(pool)
         .await?;
     Ok(())
+}
+
+fn require_bundle_engine(engine_version: &str) -> Result<()> {
+    if engine_version != crate::ENGINE_VERSION {
+        return Err(Error::Conflict(format!(
+            "bundle requires {engine_version}; this server runs {}. Publish the rules for this engine and create a new hunt.",
+            crate::ENGINE_VERSION
+        )));
+    }
+    Ok(())
+}
+
+async fn compatible_hunt_bundle(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<Uuid> {
+    let (id, engine_version): (Uuid, String) = sqlx::query_as(
+        "SELECT b.id, b.engine_version FROM hunt h
+         JOIN rule_bundle b ON b.id = h.bundle_id AND b.tenant_id = h.tenant_id
+         WHERE h.id = $1 AND h.tenant_id = $2",
+    )
+    .bind(hunt_id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("bundle for hunt {hunt_id}")))?;
+    require_bundle_engine(&engine_version)?;
+    Ok(id)
 }
 
 /// Insert one hunt match idempotently (invariant #8). Returns true if a new
@@ -253,14 +279,9 @@ pub async fn enqueue_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Resu
         return Err(Error::BadRequest(msg));
     }
 
+    let bundle_id = compatible_hunt_bundle(pool, tenant_id, hunt_id).await?;
     set_state(pool, tenant_id, hunt_id, "VALIDATING").await?;
-    let bundle_row: (Uuid,) =
-        sqlx::query_as("SELECT bundle_id FROM hunt WHERE id = $1 AND tenant_id = $2")
-            .bind(hunt_id)
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-    let sources = registry::bundle_sources(pool, tenant_id, bundle_row.0).await?;
+    let sources = registry::bundle_sources(pool, tenant_id, bundle_id).await?;
     if let Err(e) = scan::compile_bundle(&sources) {
         sqlx::query(
             "UPDATE hunt SET state = 'FAILED', error = $3, completed_at = $4
@@ -342,13 +363,8 @@ pub async fn execute_hunt(
         ));
     }
 
-    let bundle_row: (Uuid,) =
-        sqlx::query_as("SELECT bundle_id FROM hunt WHERE id = $1 AND tenant_id = $2")
-            .bind(hunt_id)
-            .bind(tenant_id)
-            .fetch_one(pool)
-            .await?;
-    let sources = registry::bundle_sources(pool, tenant_id, bundle_row.0).await?;
+    let bundle_id = compatible_hunt_bundle(pool, tenant_id, hunt_id).await?;
+    let sources = registry::bundle_sources(pool, tenant_id, bundle_id).await?;
     let compiled = match scan::compile_bundle(&sources) {
         Ok(c) => c,
         Err(e) => {
@@ -454,7 +470,7 @@ pub async fn execute_hunt(
             match cas.read(object_key) {
                 Ok(bytes) => {
                     let sample_path = cas.root().join(object_key);
-                    let outcome = crate::sandbox::scan_with_tier(
+                    let scan = crate::sandbox::scan_with_tier(
                         tier,
                         &sources,
                         Some(&compiled),
@@ -462,60 +478,81 @@ pub async fn execute_hunt(
                         Some(&sample_path),
                     )
                     .await;
-                    let rule_ids: Vec<String> =
-                        outcome.matches.iter().map(|m| m.rule_id.clone()).collect();
-                    commit_cache_entry(
-                        pool,
-                        &key,
-                        outcome.status.as_str(),
-                        &rule_ids,
-                        outcome.duration_ms,
-                        outcome.error_code.as_deref(),
-                    )
-                    .await?;
-                    match outcome.status {
-                        ScanStatus::Matched => {
-                            scanned += 1;
+                    match scan {
+                        Ok(outcome) => {
                             let rule_ids: Vec<String> =
                                 outcome.matches.iter().map(|m| m.rule_id.clone()).collect();
-                            let mitre = crate::detect::heuristic_mitre(&rule_ids);
-                            crate::detect::record(
+                            commit_cache_entry(
                                 pool,
-                                tenant_id,
-                                *artifact_id,
-                                crate::detect::DetectionInput {
-                                    source: "retro_hunt",
-                                    severity: "high",
-                                    title: &format!("Retro-hunt match: {}", rule_ids.join(",")),
-                                    detail: serde_json::json!({
-                                        "hunt_id": hunt_id,
-                                        "bundle_digest": hunt.bundle_digest,
-                                        "rules": rule_ids,
-                                    }),
-                                    mitre_techniques: &mitre,
-                                },
+                                &key,
+                                outcome.status.as_str(),
+                                &rule_ids,
+                                outcome.duration_ms,
+                                outcome.error_code.as_deref(),
                             )
-                            .await
-                            .ok();
-                            for m in &outcome.matches {
-                                let summary = serde_json::to_value(m).unwrap_or_default();
-                                commit_match(
-                                    pool,
-                                    tenant_id,
-                                    hunt_id,
-                                    *artifact_id,
-                                    &m.rule_id,
-                                    summary,
-                                )
-                                .await?;
-                                matched += 1;
-                                fire_hunt_match(pool, tenant_id, hunt_id, *artifact_id, &m.rule_id)
-                                    .await?;
+                            .await?;
+                            match outcome.status {
+                                ScanStatus::Matched => {
+                                    scanned += 1;
+                                    let rule_ids: Vec<String> =
+                                        outcome.matches.iter().map(|m| m.rule_id.clone()).collect();
+                                    let mitre = crate::detect::heuristic_mitre(&rule_ids);
+                                    crate::detect::record(
+                                        pool,
+                                        tenant_id,
+                                        *artifact_id,
+                                        crate::detect::DetectionInput {
+                                            source: "retro_hunt",
+                                            severity: "high",
+                                            title: &format!(
+                                                "Retro-hunt match: {}",
+                                                rule_ids.join(",")
+                                            ),
+                                            detail: serde_json::json!({
+                                                "hunt_id": hunt_id,
+                                                "bundle_digest": hunt.bundle_digest,
+                                                "rules": rule_ids,
+                                            }),
+                                            mitre_techniques: &mitre,
+                                        },
+                                    )
+                                    .await
+                                    .ok();
+                                    for m in &outcome.matches {
+                                        let summary = serde_json::to_value(m).unwrap_or_default();
+                                        commit_match(
+                                            pool,
+                                            tenant_id,
+                                            hunt_id,
+                                            *artifact_id,
+                                            &m.rule_id,
+                                            summary,
+                                        )
+                                        .await?;
+                                        matched += 1;
+                                        fire_hunt_match(
+                                            pool,
+                                            tenant_id,
+                                            hunt_id,
+                                            *artifact_id,
+                                            &m.rule_id,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                ScanStatus::Clean => scanned += 1,
+                                ScanStatus::Timeout => timed_out += 1,
+                                ScanStatus::Error => failed += 1,
                             }
                         }
-                        ScanStatus::Clean => scanned += 1,
-                        ScanStatus::Timeout => timed_out += 1,
-                        ScanStatus::Error => failed += 1,
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::TimedOut {
+                                timed_out += 1;
+                            } else {
+                                failed += 1;
+                            }
+                            tracing::warn!(error = %e, %hunt_id, %artifact_id, "scan helper did not return a usable result");
+                        }
                     }
                 }
                 Err(e) => {
@@ -575,17 +612,20 @@ pub async fn run_hunt(
     execute_hunt(pool, cas, tenant_id, hunt_id).await
 }
 
-/// Claim the next queued hunt job, if any. Returns `(tenant_id, hunt_id)`.
+/// Claim the next queued hunt job for this worker's engine. Returns `(tenant_id, hunt_id)`.
 /// Uses a transaction so SKIP LOCKED is safe under concurrent workers.
 pub async fn claim_next_job(pool: &PgPool, worker_id: &str) -> Result<Option<(Uuid, Uuid)>> {
     let mut tx = pool.begin().await?;
     let row: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT tenant_id, hunt_id FROM hunt_job
-         WHERE finished_at IS NULL AND claimed_at IS NULL
-         ORDER BY enqueued_at
-         FOR UPDATE SKIP LOCKED
+        "SELECT j.tenant_id, j.hunt_id FROM hunt_job j
+         JOIN hunt h ON h.id = j.hunt_id AND h.tenant_id = j.tenant_id
+         JOIN rule_bundle b ON b.id = h.bundle_id AND b.tenant_id = h.tenant_id
+         WHERE j.finished_at IS NULL AND j.claimed_at IS NULL AND b.engine_version = $1
+         ORDER BY j.enqueued_at
+         FOR UPDATE OF j SKIP LOCKED
          LIMIT 1",
     )
+    .bind(crate::ENGINE_VERSION)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((tenant_id, hunt_id)) = row else {
@@ -628,23 +668,28 @@ pub async fn forward_scan(
     object_key: &str,
     cas: &FsCas,
 ) -> Result<Vec<String>> {
-    let bundles: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, digest FROM rule_bundle WHERE tenant_id = $1 AND active")
-            .bind(tenant_id)
-            .fetch_all(pool)
-            .await?;
+    let bundles: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, digest, engine_version FROM rule_bundle WHERE tenant_id = $1 AND active",
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await?;
 
     let tier = crate::sandbox::tier_from_env();
     let sample_path = cas.root().join(object_key);
     let mut all_matches = Vec::new();
-    for (bundle_id, digest) in bundles {
+    for (bundle_id, digest, engine_version) in bundles {
+        if let Err(error) = require_bundle_engine(&engine_version) {
+            tracing::warn!(%tenant_id, %bundle_id, %error, "skipped forward scan for incompatible rule bundle");
+            continue;
+        }
         let key = ScanCacheKey::new(tenant_id, sha_raw.to_vec(), &digest);
         if cache_lookup(pool, &key).await?.is_some() {
             continue;
         }
         let sources = registry::bundle_sources(pool, tenant_id, bundle_id).await?;
         let compiled = scan::compile_bundle(&sources).map_err(Error::RuleCompile)?;
-        let outcome = crate::sandbox::scan_with_tier(
+        let scan = crate::sandbox::scan_with_tier(
             tier,
             &sources,
             Some(&compiled),
@@ -652,16 +697,32 @@ pub async fn forward_scan(
             Some(&sample_path),
         )
         .await;
-        let rule_ids: Vec<String> = outcome.matches.iter().map(|m| m.rule_id.clone()).collect();
-        commit_cache_entry(
-            pool,
-            &key,
-            outcome.status.as_str(),
-            &rule_ids,
-            outcome.duration_ms,
-            outcome.error_code.as_deref(),
-        )
-        .await?;
+        let (status, matches) = match scan {
+            Ok(outcome) => {
+                let rule_ids: Vec<String> =
+                    outcome.matches.iter().map(|m| m.rule_id.clone()).collect();
+                commit_cache_entry(
+                    pool,
+                    &key,
+                    outcome.status.as_str(),
+                    &rule_ids,
+                    outcome.duration_ms,
+                    outcome.error_code.as_deref(),
+                )
+                .await?;
+                (outcome.status, outcome.matches)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, %bundle_id, %artifact_id, "forward scan helper did not return a usable result");
+                let status = if e.kind() == std::io::ErrorKind::TimedOut {
+                    ScanStatus::Timeout
+                } else {
+                    ScanStatus::Error
+                };
+                (status, Vec::new())
+            }
+        };
+        let rule_ids: Vec<String> = matches.iter().map(|m| m.rule_id.clone()).collect();
 
         if let Some((forward_hunt_id,)) = sqlx::query_as::<_, (Uuid,)>(
             "SELECT id FROM hunt WHERE tenant_id = $1 AND bundle_id = $2 AND kind = 'forward'",
@@ -671,7 +732,7 @@ pub async fn forward_scan(
         .fetch_optional(pool)
         .await?
         {
-            for m in &outcome.matches {
+            for m in &matches {
                 let summary = serde_json::to_value(m).unwrap_or_default();
                 commit_match(
                     pool,
@@ -685,10 +746,8 @@ pub async fn forward_scan(
             }
             // Count every terminal scan (clean, match, timeout, error) so the
             // forward hunt reflects post-commit coverage, not only hits.
-            let (d_scanned, d_matched, d_timeout, d_failed) = match outcome.status {
-                ScanStatus::Clean | ScanStatus::Matched => {
-                    (1i64, outcome.matches.len() as i64, 0i64, 0i64)
-                }
+            let (d_scanned, d_matched, d_timeout, d_failed) = match status {
+                ScanStatus::Clean | ScanStatus::Matched => (1i64, matches.len() as i64, 0i64, 0i64),
                 ScanStatus::Timeout => (0, 0, 1, 0),
                 ScanStatus::Error => (0, 0, 0, 1),
             };
@@ -725,7 +784,7 @@ pub async fn forward_scan(
             )
             .await
             .ok();
-            for m in &outcome.matches {
+            for m in &matches {
                 if let Some((forward_hunt_id,)) = sqlx::query_as::<_, (Uuid,)>(
                     "SELECT id FROM hunt WHERE tenant_id = $1 AND bundle_id = $2 AND kind = 'forward'",
                 )

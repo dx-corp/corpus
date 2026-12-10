@@ -401,11 +401,23 @@ pub struct BlastRadiusHost {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HuntMatchEvidence {
+    /// Number of distinct retained artifact and rule pairs across the hunt's history.
+    pub retained_rule_matches: usize,
+    /// Rule matches from the most recent retro execution, when it established full coverage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_execution_rule_matches: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlastRadiusReport {
     pub generated_at: DateTime<Utc>,
     pub tenant_id: Uuid,
     pub query: serde_json::Value,
     pub hunt: Option<HuntResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hunt_match_evidence: Option<HuntMatchEvidence>,
+    /// Hunt reports list artifacts with retained matches across the hunt's history.
     pub artifacts: Vec<BlastRadiusArtifact>,
     pub hosts: Vec<BlastRadiusHost>,
     pub occurrences: Vec<BlastRadiusOccurrence>,
@@ -415,7 +427,7 @@ pub struct BlastRadiusReport {
     /// Present only when the report was requested with expand_variants.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant_expansion: Option<VariantExpansion>,
-    /// Present when the query matched nothing: proof of absence.
+    /// Proof of absence when coverage establishes it and no matches are retained.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attestation: Option<Attestation>,
 }
