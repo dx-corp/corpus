@@ -207,6 +207,21 @@ async fn hunt_rerun_counts_cached_timeout_and_error() {
     assert_eq!(second.scanned, 0);
     assert_eq!(second.cache_hits, 2, "rerun is a pure cache replay");
     assert_eq!(second.planned_artifacts, 2);
+
+    let report = report::by_hunt(&pool, tenant_id, hunt.id, false)
+        .await
+        .unwrap();
+    assert!(report.artifacts.is_empty());
+    assert!(
+        report.attestation.is_none(),
+        "partial coverage cannot prove absence"
+    );
+    let investigation = corpus_core::investigate::by_hunt(&pool, tenant_id, hunt.id)
+        .await
+        .unwrap();
+    assert!(investigation.blast_radius.attestation.is_none());
+    assert!(investigation.executive_summary.contains("full coverage"));
+    assert!(investigation.recommended_actions.is_empty());
 }
 
 /// Regression (M9 review): the dropper heuristic keys on the candidate's
@@ -272,6 +287,209 @@ async fn dropper_requires_first_observation_in_window() {
         !shas.contains(&old_sha.as_str()),
         "candidate with an old first observation must NOT match on a later occurrence"
     );
+}
+
+#[tokio::test]
+async fn clean_replay_distinguishes_retained_matches_from_execution_results() {
+    let Ok(url) = std::env::var("CORPUS_TEST_DATABASE_URL") else {
+        eprintln!("CORPUS_TEST_DATABASE_URL unset; skipping integration test");
+        return;
+    };
+    let pool = db::connect(&url).await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let cas_dir = tempfile::tempdir().unwrap();
+    let cas = FsCas::new(cas_dir.path()).unwrap();
+    let tenant_id = fresh_tenant(&pool, "retained-replay-evidence").await;
+    let rule = registry::create_rule(&pool, tenant_id, RULE).await.unwrap();
+    let bundle = registry::publish_bundle(&pool, tenant_id, &[rule.id], false)
+        .await
+        .unwrap();
+    let (sha, _) = import_bytes(
+        &pool,
+        &cas,
+        tenant_id,
+        "/clean",
+        b"clean synthetic bytes",
+        1,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    )
+    .await;
+    let hunt = hunts::create_hunt(&pool, tenant_id, &bundle.digest)
+        .await
+        .unwrap();
+    // Seed a retained positive to model a legacy helper verdict for these bytes.
+    sqlx::query(
+        "INSERT INTO hunt_match
+            (hunt_id, tenant_id, artifact_id, rule_id, engine_version, match_summary, created_at)
+         SELECT $1, tenant_id, id, 'CorpusDemoMarker', $4, '{}', now()
+         FROM artifact WHERE tenant_id = $2 AND sha256 = decode($3, 'hex')",
+    )
+    .bind(hunt.id)
+    .bind(tenant_id)
+    .bind(&sha)
+    .bind(corpus_core::ENGINE_VERSION)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let replay = hunts::run_hunt(&pool, &cas, tenant_id, hunt.id)
+        .await
+        .unwrap();
+    assert_eq!(replay.state, "COMPLETED");
+    assert_eq!(replay.scanned, 1);
+    assert_eq!(replay.matched, 0);
+    let blast = report::by_hunt(&pool, tenant_id, hunt.id, false)
+        .await
+        .unwrap();
+    assert_eq!(blast.artifacts.len(), 1);
+    assert_eq!(blast.artifacts[0].sha256, sha);
+    assert_eq!(blast.artifacts[0].matched_rules, ["CorpusDemoMarker"]);
+    assert!(blast.attestation.is_none());
+    let json = serde_json::to_value(&blast).unwrap();
+    assert_eq!(
+        json["hunt_match_evidence"],
+        serde_json::json!({
+            "retained_rule_matches": 1,
+            "latest_execution_rule_matches": 0
+        })
+    );
+
+    let investigation = corpus_core::investigate::by_hunt(&pool, tenant_id, hunt.id)
+        .await
+        .unwrap();
+    assert!(investigation.blast_radius.attestation.is_none());
+    assert!(
+        investigation
+            .executive_summary
+            .contains("Retained hunt matches")
+    );
+    assert!(
+        investigation
+            .executive_summary
+            .contains("latest fully covered execution was 0")
+    );
+}
+
+#[tokio::test]
+async fn engine_upgrade_keeps_historical_hunts_readable() {
+    let Ok(url) = std::env::var("CORPUS_TEST_DATABASE_URL") else {
+        eprintln!("CORPUS_TEST_DATABASE_URL unset; skipping integration test");
+        return;
+    };
+    let pool = db::connect(&url).await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let cas_dir = tempfile::tempdir().unwrap();
+    let cas = FsCas::new(cas_dir.path()).unwrap();
+    let tenant_id = fresh_tenant(&pool, "hunt-engine-upgrade").await;
+    let agent = Uuid::new_v4();
+    let boot = Uuid::new_v4();
+    let rule = registry::create_rule(&pool, tenant_id, RULE).await.unwrap();
+    let bundle = registry::publish_bundle(&pool, tenant_id, &[rule.id], true)
+        .await
+        .unwrap();
+    let (historical_sha, _) =
+        import_bytes(&pool, &cas, tenant_id, "/old", MARKER, 1, agent, boot).await;
+    let old_retro = hunts::create_hunt(&pool, tenant_id, &bundle.digest)
+        .await
+        .unwrap();
+    let old_retro = hunts::run_hunt(&pool, &cas, tenant_id, old_retro.id)
+        .await
+        .unwrap();
+    assert_eq!(old_retro.matched, 1);
+
+    // Represent the historical bundle and results as they were stored by the old engine.
+    let old_engine = "yara-x-1.23.0";
+    let old_digest = "previous-engine-bundle";
+    sqlx::query("UPDATE rule_bundle SET engine_version = $2, digest = $3 WHERE id = $1")
+        .bind(bundle.id)
+        .bind(old_engine)
+        .bind(old_digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hunt SET bundle_digest = $3 WHERE tenant_id = $1 AND bundle_id = $2")
+        .bind(tenant_id)
+        .bind(bundle.id)
+        .bind(old_digest)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hunt_match SET engine_version = $2 WHERE tenant_id = $1")
+        .bind(tenant_id)
+        .bind(old_engine)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    use corpus_core::error::Error;
+    assert!(matches!(
+        hunts::create_hunt(&pool, tenant_id, old_digest).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        hunts::enqueue_hunt(&pool, tenant_id, old_retro.id).await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        hunts::execute_hunt(&pool, &cas, tenant_id, old_retro.id).await,
+        Err(Error::Conflict(_))
+    ));
+    let historical = report::by_hunt(&pool, tenant_id, old_retro.id, false)
+        .await
+        .unwrap();
+    assert_eq!(historical.artifacts.len(), 1);
+    assert_eq!(historical.artifacts[0].sha256, historical_sha);
+    let old_retro = hunts::get_hunt(&pool, tenant_id, old_retro.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (old_retro.state.as_str(), old_retro.matched),
+        ("COMPLETED", 1)
+    );
+
+    let replacement = registry::publish_bundle(&pool, tenant_id, &[rule.id], true)
+        .await
+        .unwrap();
+    assert_ne!(replacement.id, bundle.id);
+    assert_eq!(replacement.engine_version, corpus_core::ENGINE_VERSION);
+    import_bytes(
+        &pool,
+        &cas,
+        tenant_id,
+        "/new",
+        b"new CORPUS_DEMO_MARKER_STRING",
+        2,
+        agent,
+        boot,
+    )
+    .await;
+    let forward: Vec<(String, String)> = sqlx::query_as(
+        "SELECT h.bundle_digest, m.engine_version
+         FROM hunt_match m JOIN hunt h ON h.id = m.hunt_id
+         WHERE m.tenant_id = $1 AND h.kind = 'forward'
+         ORDER BY m.created_at",
+    )
+    .bind(tenant_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        forward,
+        [
+            (old_digest.to_string(), old_engine.to_string()),
+            (replacement.digest, replacement.engine_version),
+        ]
+    );
+    let wrong_engine_cache: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM scan_cache WHERE tenant_id = $1 AND rule_bundle_digest = $2",
+    )
+    .bind(tenant_id)
+    .bind(old_digest)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(wrong_engine_cache, 0);
 }
 
 /// import_bytes with a caller-controlled occurrence (custom observed_at).

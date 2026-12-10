@@ -5,7 +5,10 @@
 //! this?" view. Reports are assembled from occurrences, edges, and group
 //! membership without shipping sample bytes to the client.
 
-use crate::dto::{BlastRadiusArtifact, BlastRadiusHost, BlastRadiusOccurrence, BlastRadiusReport};
+use crate::dto::{
+    BlastRadiusArtifact, BlastRadiusHost, BlastRadiusOccurrence, BlastRadiusReport,
+    HuntMatchEvidence, HuntResponse,
+};
 use crate::error::{Error, Result};
 use crate::hunts;
 use chrono::{DateTime, Utc};
@@ -34,6 +37,10 @@ struct OccurrenceRow {
     received_at: DateTime<Utc>,
     process_evidence: Option<serde_json::Value>,
     artifact_sha256: Vec<u8>,
+}
+
+fn has_full_coverage(hunt: &HuntResponse) -> bool {
+    hunt.state == "COMPLETED" && hunt.scanned + hunt.cache_hits == hunt.planned_artifacts
 }
 
 async fn attestation_for(
@@ -78,21 +85,31 @@ async fn build_report(
     matched_rules: &BTreeMap<Uuid, Vec<String>>,
     expand_variants: bool,
 ) -> Result<BlastRadiusReport> {
+    let hunt_match_evidence = hunt.as_ref().map(|hunt| HuntMatchEvidence {
+        retained_rule_matches: matched_rules.values().map(Vec::len).sum(),
+        latest_execution_rule_matches: (hunt.kind == "retro" && has_full_coverage(hunt))
+            .then_some(hunt.matched),
+    });
     if artifact_ids.is_empty() {
         // Proof of absence (M5): "no match across the complete retained
         // history as of this watermark" is an evidentiary output.
-        let attestation = attestation_for(pool, tenant_id, &hunt).await?;
+        let attestation = if hunt.as_ref().is_none_or(has_full_coverage) {
+            Some(attestation_for(pool, tenant_id, &hunt).await?)
+        } else {
+            None
+        };
         return Ok(BlastRadiusReport {
             generated_at: Utc::now(),
             tenant_id,
             query,
             hunt,
+            hunt_match_evidence,
             artifacts: vec![],
             hosts: vec![],
             occurrences: vec![],
             verification_state: HISTORICAL_OBSERVATION_ONLY.to_string(),
             variant_expansion: None,
-            attestation: Some(attestation),
+            attestation,
         });
     }
 
@@ -176,6 +193,7 @@ async fn build_report(
         tenant_id,
         query,
         hunt,
+        hunt_match_evidence,
         artifacts: artifact_views,
         hosts: hosts.into_values().collect(),
         occurrences: occurrences
@@ -309,7 +327,7 @@ async fn expand_variants_for(
     })
 }
 
-/// Blast radius of every artifact matched by a hunt (spec 17.1 step 1-5).
+/// Blast radius of the retained matches across a hunt's history (spec 17.1 step 1-5).
 pub async fn by_hunt(
     pool: &PgPool,
     tenant_id: Uuid,

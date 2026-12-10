@@ -432,6 +432,11 @@ async fn analyst_surface_end_to_end() {
         .unwrap();
     let att2 = br2.attestation.expect("empty hunt carries attestation");
     assert_eq!(att2.artifacts_evaluated, miss_hunt.planned_artifacts);
+    let investigation = corpus_core::investigate::by_hunt(&pool, tenant_id, miss_hunt.id)
+        .await
+        .unwrap();
+    assert!(investigation.blast_radius.attestation.is_some());
+    assert_eq!(investigation.recommended_actions[0].action, "none");
 
     // ===== 7. intel scope stays out of rarity/hunts =====
     let _intel_fin = ingest::finalize(&pool, &cas, tenant_id, &{
