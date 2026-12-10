@@ -310,14 +310,20 @@ impl AgentRow {
     }
 }
 
-const AGENT_COLS: &str = "id, host_name, version, enrolled_at, last_heartbeat_at, last_upload_at,
-     policy_digest, baseline_state, baseline_percent, queue_depth, spool_bytes,
-     oldest_pending_secs, sensor, outcome_counts, clock_offset_ms";
+macro_rules! agent_columns {
+    () => {
+        "id, host_name, version, enrolled_at, last_heartbeat_at, last_upload_at,
+         policy_digest, baseline_state, baseline_percent, queue_depth, spool_bytes,
+         oldest_pending_secs, sensor, outcome_counts, clock_offset_ms"
+    };
+}
 
 /// List agents for a tenant with last-heartbeat metadata.
 pub async fn list_agents(pool: &PgPool, tenant_id: Uuid) -> Result<Vec<AgentStatusResponse>> {
-    let rows = sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT {AGENT_COLS} FROM agent WHERE tenant_id = $1 ORDER BY enrolled_at"
+    let rows = sqlx::query_as::<_, AgentRow>(concat!(
+        "SELECT ",
+        agent_columns!(),
+        " FROM agent WHERE tenant_id = $1 ORDER BY enrolled_at"
     ))
     .bind(tenant_id)
     .fetch_all(pool)
@@ -331,8 +337,10 @@ pub async fn agent_status(
     tenant_id: Uuid,
     agent_id: Uuid,
 ) -> Result<AgentStatusResponse> {
-    let row = sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT {AGENT_COLS} FROM agent WHERE tenant_id = $1 AND id = $2"
+    let row = sqlx::query_as::<_, AgentRow>(concat!(
+        "SELECT ",
+        agent_columns!(),
+        " FROM agent WHERE tenant_id = $1 AND id = $2"
     ))
     .bind(tenant_id)
     .bind(agent_id)

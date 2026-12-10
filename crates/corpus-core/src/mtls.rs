@@ -14,6 +14,7 @@
 //!   in [`crate::auth`])
 
 use crate::error::{Error, Result};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -161,8 +162,7 @@ pub fn sign_client_cert(
 }
 
 fn pem_der(pem: &str) -> Result<Vec<u8>> {
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .map_err(|e| Error::BadRequest(format!("pem: {e}")))?;
     let first = certs
@@ -172,9 +172,8 @@ fn pem_der(pem: &str) -> Result<Vec<u8>> {
     Ok(first.to_vec())
 }
 
-fn pem_key_der(pem: &str) -> Result<rustls::pki_types::PrivatePkcs8KeyDer<'static>> {
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    let keys: Vec<_> = rustls_pemfile::pkcs8_private_keys(&mut reader)
+fn pem_key_der(pem: &str) -> Result<PrivatePkcs8KeyDer<'static>> {
+    let keys: Vec<_> = PrivatePkcs8KeyDer::pem_slice_iter(pem.as_bytes())
         .collect::<std::result::Result<_, _>>()
         .map_err(|e| Error::BadRequest(format!("key pem: {e}")))?;
     keys.into_iter()

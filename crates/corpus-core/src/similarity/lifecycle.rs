@@ -279,7 +279,7 @@ async fn repair_group(pool: &PgPool, tenant: Uuid, group_id: Uuid) -> Result<Rep
     })
 }
 
-async fn count(pool: &PgPool, sql: &str, tenant: Uuid, artifact: Uuid) -> Result<u64> {
+async fn count(pool: &PgPool, sql: &'static str, tenant: Uuid, artifact: Uuid) -> Result<u64> {
     let n: i64 = sqlx::query_scalar(sql)
         .bind(tenant)
         .bind(artifact)
