@@ -77,9 +77,13 @@ impl HuntRow {
     }
 }
 
-const HUNT_COLS: &str = "id, kind, bundle_id, bundle_digest, state, corpus_watermark,
-     planned_artifacts, scanned, cache_hits, matched, timed_out, failed,
-     error, created_at, started_at, completed_at";
+macro_rules! hunt_columns {
+    () => {
+        "id, kind, bundle_id, bundle_digest, state, corpus_watermark,
+         planned_artifacts, scanned, cache_hits, matched, timed_out, failed,
+         error, created_at, started_at, completed_at"
+    };
+}
 
 /// Create a DRAFT retro-hunt bound to a published bundle digest.
 pub async fn create_hunt(
@@ -89,10 +93,11 @@ pub async fn create_hunt(
 ) -> Result<HuntResponse> {
     let bundle = registry::get_bundle(pool, tenant_id, bundle_digest).await?;
     let id = Uuid::new_v4();
-    let row = sqlx::query_as::<_, HuntRow>(&format!(
+    let row = sqlx::query_as::<_, HuntRow>(concat!(
         "INSERT INTO hunt (id, tenant_id, kind, bundle_id, bundle_digest, state, created_at)
          VALUES ($1,$2,'retro',$3,$4,'DRAFT',$5)
-         RETURNING {HUNT_COLS}"
+         RETURNING ",
+        hunt_columns!()
     ))
     .bind(id)
     .bind(tenant_id)
@@ -106,8 +111,10 @@ pub async fn create_hunt(
 
 /// Fetch hunt status counters for a tenant-scoped hunt id.
 pub async fn get_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<HuntResponse> {
-    let row = sqlx::query_as::<_, HuntRow>(&format!(
-        "SELECT {HUNT_COLS} FROM hunt WHERE tenant_id = $1 AND id = $2"
+    let row = sqlx::query_as::<_, HuntRow>(concat!(
+        "SELECT ",
+        hunt_columns!(),
+        " FROM hunt WHERE tenant_id = $1 AND id = $2"
     ))
     .bind(tenant_id)
     .bind(hunt_id)
@@ -119,8 +126,10 @@ pub async fn get_hunt(pool: &PgPool, tenant_id: Uuid, hunt_id: Uuid) -> Result<H
 
 /// List hunts for a tenant (newest first).
 pub async fn list_hunts(pool: &PgPool, tenant_id: Uuid) -> Result<Vec<HuntResponse>> {
-    let rows = sqlx::query_as::<_, HuntRow>(&format!(
-        "SELECT {HUNT_COLS} FROM hunt WHERE tenant_id = $1 ORDER BY created_at"
+    let rows = sqlx::query_as::<_, HuntRow>(concat!(
+        "SELECT ",
+        hunt_columns!(),
+        " FROM hunt WHERE tenant_id = $1 ORDER BY created_at"
     ))
     .bind(tenant_id)
     .fetch_all(pool)
