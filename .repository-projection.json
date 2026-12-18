@@ -3,11 +3,11 @@
   "projection": "corpus",
   "projectionSchemaVersion": 1,
   "sourceRepository": "dx-corp/mono",
-  "sourceSha": "ae8dc4a51179dffe6e5961cd73a4cd6b68f8c940",
+  "sourceSha": "6802005497d863b628c0b27d25990c48e5c0eada",
   "destinationRepository": "dx-corp/corpus",
-  "priorProjectedBase": "f567a3aee932a62069c8efd54637fa07f3967b5e",
+  "priorProjectedBase": "710492bdbef954ecaa3be56a78c915e72358842f",
   "definitionDigest": "683df38f1d4ccb2274bff5b7c092a91519808bb1948545c0dfa6223e7cd43cb4",
   "toolDigest": "8ad4238721692b6dd159ce3b6bd59e8a72129dd4",
-  "contentDigest": "66a1a58271d225de5da78cf2182b8f17d321dc1c167d8c4415f70d2332efd620",
+  "contentDigest": "0b10c0de30aa21b1ea38f9954354aed09d9b7bd597ed89efc0fb2dc67b485196",
   "publicationEligible": true
 }
